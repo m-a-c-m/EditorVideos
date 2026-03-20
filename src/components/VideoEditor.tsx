@@ -37,6 +37,7 @@ interface VideoInfo {
 interface BuildState {
   tab: Tab;
   extraOp: ExtraOp;
+  trimEnabled: boolean;
   duration: number;
   trimStart: number; trimEnd: number; trimMode: "copy" | "reencode";
   rotation: 0 | 90 | 180 | 270; flipH: boolean; flipV: boolean;
@@ -72,6 +73,8 @@ interface BuildResult {
   extraInputs: Array<{ name: string; data: File | Blob }>;
   gifMode?: boolean;
   mergeMode?: boolean;
+  gifTrimStart?: number;
+  gifTrimDuration?: number;
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -331,6 +334,170 @@ function buildFFmpegArgs(s: BuildState): BuildResult {
   return { args: [], outputFile: "output.mp4", extraInputs };
 }
 
+// ── buildCombinedArgs — combines ALL tabs into one FFmpeg pass ────────────────
+function buildCombinedArgs(s: BuildState): BuildResult {
+  const extraInputs: Array<{ name: string; data: File | Blob }> = [];
+
+  // GIF needs 2-pass handling
+  if (s.outputFormat === "gif") {
+    return {
+      args: [], outputFile: "output.gif", extraInputs, gifMode: true,
+      gifTrimStart: s.trimEnabled ? s.trimStart : undefined,
+      gifTrimDuration: s.trimEnabled ? (s.trimEnd - s.trimStart) : undefined,
+    };
+  }
+
+  const extMap: Record<string, string> = { mp4: "mp4", webm: "webm", mkv: "mkv", avi: "avi" };
+  const outputFile = `output.${extMap[s.outputFormat] ?? "mp4"}`;
+  const vFilters: string[] = [];
+  const aFilters: string[] = [];
+  const preArgs: string[] = [];
+
+  // Loop (must precede -i)
+  if (s.loopCount > 1) preArgs.push("-stream_loop", String(s.loopCount - 1));
+  // Fast seek before -i
+  if (s.trimEnabled) preArgs.push("-ss", String(s.trimStart));
+
+  const args = [...preArgs, "-i", "input"];
+
+  // Trim duration
+  if (s.trimEnabled) args.push("-t", String(s.trimEnd - s.trimStart));
+  // Remove metadata
+  if (s.removeMetadata) args.push("-map_metadata", "-1");
+
+  // ── Transform ─────────────────────────────────────────────────────────────
+  if (s.rotation === 90) vFilters.push("transpose=1");
+  else if (s.rotation === 180) vFilters.push("transpose=1,transpose=1");
+  else if (s.rotation === 270) vFilters.push("transpose=2");
+  if (s.flipH) vFilters.push("hflip");
+  if (s.flipV) vFilters.push("vflip");
+  if (s.reverse) { vFilters.push("reverse"); aFilters.push("areverse"); }
+  if (s.speed !== 1) {
+    vFilters.push(`setpts=${(1 / s.speed).toFixed(6)}*PTS`);
+    const atempoMap: Record<number, string> = {
+      0.25: "atempo=0.5,atempo=0.5", 0.5: "atempo=0.5", 0.75: "atempo=0.75",
+      1.5: "atempo=1.5", 2: "atempo=2.0", 4: "atempo=2.0,atempo=2.0",
+    };
+    if (atempoMap[s.speed]) aFilters.push(atempoMap[s.speed]);
+  }
+  if (s.cropPreset && s.cropPreset !== "free") {
+    const [wr, hr] = s.cropPreset.split(":").map(Number);
+    const iw = s.videoWidth, ih = s.videoHeight;
+    let cw = iw, ch = ih;
+    if (iw / ih > wr / hr) { ch = ih; cw = Math.floor(ch * wr / hr); if (cw % 2 !== 0) cw -= 1; }
+    else { cw = iw; ch = Math.floor(cw * hr / wr); if (ch % 2 !== 0) ch -= 1; }
+    vFilters.push(`crop=${cw}:${ch}:${Math.floor((iw - cw) / 2)}:${Math.floor((ih - ch) / 2)}`);
+  }
+  if (s.padding) {
+    const tw = s.videoWidth % 2 === 0 ? s.videoWidth : s.videoWidth - 1;
+    const th = Math.round(tw * 9 / 16) % 2 === 0 ? Math.round(tw * 9 / 16) : Math.round(tw * 9 / 16) - 1;
+    vFilters.push(`pad=${tw}:${th}:(ow-iw)/2:(oh-ih)/2:black`);
+  }
+
+  // ── Compress: resolution ──────────────────────────────────────────────────
+  const resMap: Record<string, number> = { "2160p": 3840, "1080p": 1920, "720p": 1280, "480p": 854, "360p": 640 };
+  if (s.resolution !== "original" && s.resolution !== "custom" && resMap[s.resolution]) {
+    vFilters.push(`scale=${resMap[s.resolution]}:-2`);
+  } else if (s.resolution === "custom") {
+    vFilters.push(`scale=${s.customWidth}:${s.customHeight}`);
+  }
+
+  // ── Extras: video fade ────────────────────────────────────────────────────
+  if (s.fadeInDuration > 0) vFilters.push(`fade=t=in:d=${s.fadeInDuration}`);
+  if (s.fadeOutDuration > 0) {
+    const st = Math.max(0, s.duration - s.fadeOutDuration);
+    vFilters.push(`fade=t=out:st=${st.toFixed(2)}:d=${s.fadeOutDuration}`);
+  }
+
+  // ── Subtitles (must be last vFilter) ─────────────────────────────────────
+  if (s.subtitleFile) {
+    extraInputs.push({ name: "subs.srt", data: s.subtitleFile });
+    vFilters.push("subtitles=subs.srt");
+  }
+
+  // ── Audio filters ─────────────────────────────────────────────────────────
+  if (!s.mute) {
+    if (s.volume !== 100) aFilters.push(`volume=${(s.volume / 100).toFixed(2)}`);
+    if (s.audioFadeIn > 0) aFilters.push(`afade=t=in:d=${s.audioFadeIn}`);
+    if (s.audioFadeOut > 0) {
+      const st = Math.max(0, s.duration - s.audioFadeOut);
+      aFilters.push(`afade=t=out:st=${st.toFixed(2)}:d=${s.audioFadeOut}`);
+    }
+    if (s.normalizeAudio) aFilters.push("loudnorm");
+    // Audio fade from extras (if different from audio tab values)
+    if (s.fadeInDuration > 0 && s.fadeInDuration !== s.audioFadeIn) {
+      aFilters.push(`afade=t=in:d=${s.fadeInDuration}`);
+    }
+    if (s.fadeOutDuration > 0 && s.fadeOutDuration !== s.audioFadeOut) {
+      const st = Math.max(0, s.duration - s.fadeOutDuration);
+      aFilters.push(`afade=t=out:st=${st.toFixed(2)}:d=${s.fadeOutDuration}`);
+    }
+  }
+
+  // ── Replace audio (needs second input) ───────────────────────────────────
+  if (s.replaceAudioFile && !s.mute) {
+    extraInputs.push({ name: "audio_new", data: s.replaceAudioFile });
+    args.push("-i", "audio_new", "-map", "0:v:0", "-map", "1:a:0");
+    if (vFilters.length > 0) args.push("-vf", vFilters.join(","));
+    if (s.outputFormat === "webm") {
+      args.push("-c:v", "libvpx-vp9", "-crf", "30", "-b:v", "0", "-c:a", "libopus");
+    } else {
+      args.push("-c:v", s.videoCodec, "-crf", String(s.crf), "-preset", s.preset, "-c:a", "aac");
+    }
+    args.push("-shortest", outputFile);
+    return { args, outputFile, extraInputs };
+  }
+
+  // ── Watermark (needs filter_complex — incompatible with -vf) ─────────────
+  if (s.watermarkFile) {
+    extraInputs.push({ name: "watermark.png", data: s.watermarkFile });
+    args.push("-i", "watermark.png");
+    const alpha = (s.watermarkOpacity / 100).toFixed(2);
+    const overlayPos: Record<string, string> = {
+      "top-left": "10:10", "top-right": "W-w-10:10",
+      "bottom-left": "10:H-h-10", "bottom-right": "W-w-10:H-h-10",
+      "center": "(W-w)/2:(H-h)/2",
+    };
+    const pos = overlayPos[s.watermarkPosition] ?? "W-w-10:H-h-10";
+    const wmFilter = `[1:v]format=rgba,colorchannelmixer=aa=${alpha}[wm]`;
+    if (vFilters.length > 0) {
+      args.push("-filter_complex", `[0:v]${vFilters.join(",")}[base];${wmFilter};[base][wm]overlay=${pos}[out]`, "-map", "[out]");
+    } else {
+      args.push("-filter_complex", `${wmFilter};[0:v][wm]overlay=${pos}[out]`, "-map", "[out]");
+    }
+    if (!s.mute) {
+      args.push("-map", "0:a");
+      if (aFilters.length > 0) args.push("-af", aFilters.join(","));
+    } else {
+      args.push("-an");
+    }
+  } else {
+    if (vFilters.length > 0) args.push("-vf", vFilters.join(","));
+    if (!s.mute && aFilters.length > 0) args.push("-af", aFilters.join(","));
+    if (s.mute) args.push("-an");
+  }
+
+  if (s.fps !== null) args.push("-r", String(s.fps));
+
+  // ── Codec ─────────────────────────────────────────────────────────────────
+  const hasFilters = vFilters.length > 0 || aFilters.length > 0 || s.mute || !!s.watermarkFile;
+  const pureStreamCopy = !hasFilters && s.outputFormat === "mp4" && s.trimEnabled
+    && s.trimMode === "copy" && !s.removeMetadata && s.loopCount <= 1;
+
+  if (pureStreamCopy) {
+    args.push("-c", "copy");
+  } else if (s.outputFormat === "webm") {
+    args.push("-c:v", "libvpx-vp9", "-crf", "30", "-b:v", "0");
+    if (!s.mute) args.push("-c:a", "libopus");
+  } else {
+    args.push("-c:v", s.videoCodec, "-crf", String(s.crf), "-preset", s.preset);
+    if (!s.mute) args.push("-c:a", s.audioCodec);
+  }
+
+  args.push(outputFile);
+  return { args, outputFile, extraInputs };
+}
+
 // ── VideoEditor component ─────────────────────────────────────────────────────
 export default function VideoEditor({ locale = "es" }: Props) {
   const isEs = locale === "es";
@@ -353,6 +520,7 @@ export default function VideoEditor({ locale = "es" }: Props) {
   const [activeTab, setActiveTab] = useState<Tab>("trim");
 
   // ── Tab 1: Trim ───────────────────────────────────────────────────────────
+  const [trimEnabled, setTrimEnabled] = useState(false);
   const [trimStart, setTrimStart] = useState(0);
   const [trimEnd, setTrimEnd] = useState(0);
   const [trimMode, setTrimMode] = useState<"copy" | "reencode">("copy");
@@ -548,6 +716,7 @@ export default function VideoEditor({ locale = "es" }: Props) {
 
       const state: BuildState = {
         tab: activeTab, extraOp,
+        trimEnabled,
         duration: videoInfo.duration,
         trimStart, trimEnd, trimMode,
         rotation, flipH, flipV, speed, fps,
@@ -564,7 +733,11 @@ export default function VideoEditor({ locale = "es" }: Props) {
         videoWidth: videoInfo.width, videoHeight: videoInfo.height,
       };
 
-      const result = buildFFmpegArgs(state);
+      // Standalone ops: extract audio, extract frame, gif-segment, merge
+      const isStandaloneOp = !!extractAudioFormat
+        || (activeTab === "extras" && (extraOp === "extract-frame" || extraOp === "gif-segment" || extraOp === "merge"));
+
+      const result = isStandaloneOp ? buildFFmpegArgs(state) : buildCombinedArgs(state);
 
       // Write extra inputs
       for (const ei of result.extraInputs) {
@@ -573,26 +746,29 @@ export default function VideoEditor({ locale = "es" }: Props) {
 
       // ── GIF 2-pass ─────────────────────────────────────────────────────
       if (result.gifMode) {
-        const isSegment = activeTab === "extras" && extraOp === "gif-segment";
-        const segArgs = isSegment
-          ? ["-ss", String(gifStart), "-to", String(gifEnd)]
-          : [];
-        const fw = activeTab === "convert" ? gifFps : gifFps;
-        const gw = activeTab === "convert" ? gifWidth : gifWidth;
+        const isSegment = isStandaloneOp && activeTab === "extras" && extraOp === "gif-segment";
+        // Trim args: from gif-segment op OR from combined trim
+        let ssArgs: string[] = [];
+        let tArgs: string[] = [];
+        if (isSegment) {
+          ssArgs = ["-ss", String(gifStart)];
+          tArgs = ["-t", String(gifEnd - gifStart)];
+        } else if (result.gifTrimStart !== undefined && result.gifTrimDuration !== undefined) {
+          ssArgs = ["-ss", String(result.gifTrimStart)];
+          tArgs = ["-t", String(result.gifTrimDuration)];
+        }
+        const fw = gifFps;
+        const gw = gifWidth;
 
         // Pass 1: palette
         await ff.exec([
-          "-i", "input",
-          ...(isSegment ? segArgs.slice(0, 4) : []),
+          ...ssArgs, "-i", "input", ...tArgs,
           "-vf", `fps=${fw},scale=${gw}:-1:flags=lanczos,palettegen`,
           "palette.png",
         ]);
         // Pass 2: apply palette
-        const filterParts = isSegment ? segArgs : [];
         await ff.exec([
-          "-i", "input",
-          "-i", "palette.png",
-          ...filterParts,
+          ...ssArgs, "-i", "input", "-i", "palette.png", ...tArgs,
           "-filter_complex", `fps=${fw},scale=${gw}:-1:flags=lanczos[x];[x][1:v]paletteuse`,
           "output.gif",
         ]);
@@ -673,7 +849,7 @@ export default function VideoEditor({ locale = "es" }: Props) {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     file, videoInfo, activeTab, extraOp, ffmpegLoaded, loadFFmpeg, isEs,
-    trimStart, trimEnd, trimMode,
+    trimEnabled, trimStart, trimEnd, trimMode,
     rotation, flipH, flipV, speed, fps, cropPreset, padding, reverse,
     mute, volume, extractAudioFormat, audioFadeIn, audioFadeOut, normalizeAudio, replaceAudioFile,
     crf, preset, resolution, customWidth, customHeight,
@@ -794,28 +970,39 @@ export default function VideoEditor({ locale = "es" }: Props) {
       </div>
 
       {/* Tabs */}
-      <div className="overflow-x-auto">
-        <div className="flex min-w-max gap-0.5 border-b border-border/20">
-          {TABS.map((t) => (
-            <button
-              key={t.id}
-              onClick={() => {
-                setActiveTab(t.id);
-                setResultUrlSafe(null);
-                setError(null);
-              }}
-              className={`flex items-center gap-1.5 rounded-t-lg px-4 py-2.5 text-sm font-medium transition-colors ${
-                activeTab === t.id
-                  ? "border border-b-background border-border/20 bg-surface/60 text-primary"
-                  : "text-text-muted hover:text-text"
-              }`}
-            >
-              <span className="text-base">{t.icon}</span>
-              {isEs ? t.labelEs : t.labelEn}
-            </button>
-          ))}
-        </div>
-      </div>
+      {(() => {
+        const tabActive: Record<Tab, boolean> = {
+          trim: trimEnabled,
+          transform: rotation !== 0 || flipH || flipV || speed !== 1 || fps !== null || cropPreset !== null || padding || reverse,
+          audio: mute || volume !== 100 || !!extractAudioFormat || audioFadeIn > 0 || audioFadeOut > 0 || normalizeAudio || !!replaceAudioFile,
+          compress: crf !== 28 || preset !== "fast" || resolution !== "original",
+          convert: outputFormat !== "mp4" || videoCodec !== "libx264" || audioCodec !== "aac",
+          extras: !!watermarkFile || fadeInDuration > 0 || fadeOutDuration > 0 || loopCount > 1 || removeMetadata || !!subtitleFile,
+        };
+        return (
+          <div className="overflow-x-auto">
+            <div className="flex min-w-max gap-0.5 border-b border-border/20">
+              {TABS.map((t) => (
+                <button
+                  key={t.id}
+                  onClick={() => { setActiveTab(t.id); setResultUrlSafe(null); setError(null); }}
+                  className={`relative flex items-center gap-1.5 rounded-t-lg px-4 py-2.5 text-sm font-medium transition-colors ${
+                    activeTab === t.id
+                      ? "border border-b-background border-border/20 bg-surface/60 text-primary"
+                      : "text-text-muted hover:text-text"
+                  }`}
+                >
+                  <span className="text-base">{t.icon}</span>
+                  {isEs ? t.labelEs : t.labelEn}
+                  {tabActive[t.id] && (
+                    <span className="ml-0.5 h-1.5 w-1.5 rounded-full bg-primary" />
+                  )}
+                </button>
+              ))}
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Tab content */}
       <div className="rounded-xl border border-border/20 bg-surface/30 p-5">
@@ -823,7 +1010,17 @@ export default function VideoEditor({ locale = "es" }: Props) {
         {/* ── Trim ─────────────────────────────────────────────────────── */}
         {activeTab === "trim" && (
           <div className="space-y-5">
-            {videoInfo && (
+            <div className="flex items-center justify-between">
+              <button onClick={() => setTrimEnabled(!trimEnabled)} className={btnToggle(trimEnabled)}>
+                ✂️ {isEs ? (trimEnabled ? "Recorte activado" : "Activar recorte") : (trimEnabled ? "Trim enabled" : "Enable trim")}
+              </button>
+              {!trimEnabled && (
+                <p className="text-xs text-text-muted/50">
+                  {isEs ? "Activa el recorte para seleccionar el segmento a conservar." : "Enable trim to select which segment to keep."}
+                </p>
+              )}
+            </div>
+            {videoInfo && trimEnabled && (
               <>
                 <div className="space-y-2">
                   <div className="flex justify-between text-xs text-text-muted">
@@ -869,7 +1066,7 @@ export default function VideoEditor({ locale = "es" }: Props) {
                 </div>
               </>
             )}
-            <div>
+            {trimEnabled && <div>
               <label className="mb-2 block text-sm font-medium text-text-muted">
                 {isEs ? "Modo de corte" : "Cut mode"}
               </label>
@@ -887,7 +1084,7 @@ export default function VideoEditor({ locale = "es" }: Props) {
                   ? (isEs ? "Sin re-encode: más rápido, corte puede variar ±1s" : "No re-encode: faster, cut may vary ±1s")
                   : (isEs ? "Re-encode: corte exacto al fotograma, más lento" : "Re-encode: frame-accurate cut, slower")}
               </p>
-            </div>
+            </div>}
           </div>
         )}
 
@@ -1442,6 +1639,43 @@ export default function VideoEditor({ locale = "es" }: Props) {
           </div>
         )}
       </div>
+
+      {/* Active operations summary */}
+      {(() => {
+        const ops: string[] = [];
+        if (trimEnabled) ops.push(isEs ? `Recortar ${formatDuration(trimStart)}–${formatDuration(trimEnd)}` : `Trim ${formatDuration(trimStart)}–${formatDuration(trimEnd)}`);
+        if (rotation !== 0) ops.push(`Rotar ${rotation}°`);
+        if (flipH) ops.push(isEs ? "Voltear H" : "Flip H");
+        if (flipV) ops.push(isEs ? "Voltear V" : "Flip V");
+        if (speed !== 1) ops.push(`×${speed}`);
+        if (fps !== null) ops.push(`${fps} fps`);
+        if (cropPreset) ops.push(`Crop ${cropPreset}`);
+        if (reverse) ops.push("Reverse");
+        if (mute) ops.push(isEs ? "Sin audio" : "Mute");
+        else if (volume !== 100) ops.push(`Vol ${volume}%`);
+        if (normalizeAudio) ops.push("Normalize");
+        if (replaceAudioFile) ops.push(isEs ? "Reemplazar audio" : "Replace audio");
+        if (resolution !== "original") ops.push(resolution);
+        if (crf !== 28 || preset !== "fast") ops.push(`CRF ${crf} ${preset}`);
+        if (outputFormat !== "mp4") ops.push(outputFormat.toUpperCase());
+        if (watermarkFile) ops.push(isEs ? "Marca agua" : "Watermark");
+        if (subtitleFile) ops.push(isEs ? "Subtítulos" : "Subtitles");
+        if (fadeInDuration > 0 || fadeOutDuration > 0) ops.push("Fade");
+        if (loopCount > 1) ops.push(`Loop ×${loopCount}`);
+        if (removeMetadata) ops.push(isEs ? "Sin metadatos" : "No metadata");
+        if (activeTab === "extras" && extraOp === "extract-frame") ops.push(isEs ? "Extraer fotograma" : "Extract frame");
+        if (activeTab === "extras" && extraOp === "gif-segment") ops.push("GIF segmento");
+        if (activeTab === "extras" && extraOp === "merge") ops.push(isEs ? "Unir vídeos" : "Merge");
+        if (extractAudioFormat) ops.push(`→ ${extractAudioFormat.toUpperCase()}`);
+        if (ops.length === 0) return null;
+        return (
+          <div className="flex flex-wrap gap-1.5">
+            {ops.map((op) => (
+              <span key={op} className="rounded-full border border-primary/30 bg-primary/10 px-2.5 py-0.5 text-xs text-primary">{op}</span>
+            ))}
+          </div>
+        );
+      })()}
 
       {/* Error */}
       {error && (
